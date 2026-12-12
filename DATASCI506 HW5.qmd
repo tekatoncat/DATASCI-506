@@ -1,0 +1,544 @@
+---
+title: "DATASCI 506 Homework Set 5"
+lang: en
+format:
+  html:
+    code-fold: true
+    embed-resources: true
+execute:
+  message: false
+---
+
+Repository: [DATASCI-506](https://github.com/tekatoncat/DATASCI-506)
+
+```{r}
+#| label: setup
+Sys.setenv(LANGUAGE = "en")
+invisible(Sys.setlocale("LC_TIME", "C"))
+
+plotly_lib <- "homework5_library"
+if (dir.exists(plotly_lib)) {
+  .libPaths(c(.libPaths(), plotly_lib))
+}
+```
+
+# Problem 1: S4 Wald confidence intervals
+
+## (a) Class and constructor
+
+I store the two endpoints and the confidence level. The mean is the midpoint, and the standard error is the half-width divided by the normal critical value. A zero standard error gives a point interval.
+
+```{r}
+#| label: wald-class
+#' Check the endpoints and confidence level of a Wald interval
+#' @param object A waldCI object.
+#' @return TRUE for a valid interval or an error message.
+validate_wald <- function(object) {
+  values <- list(object@lb, object@ub, object@level)
+  if (!all(vapply(values, function(x) length(x) == 1L && is.finite(x),
+                  logical(1)))) {
+    return("Bounds and level must be finite numbers of length one.")
+  }
+  if (object@level <= 0 || object@level >= 1) {
+    return("Confidence level must be between 0 and 1.")
+  }
+  if (object@lb > object@ub) {
+    return("Lower bound must be at most the upper bound.")
+  }
+  TRUE
+}
+
+setClass(
+  "waldCI",
+  slots = c(lb = "numeric", ub = "numeric", level = "numeric"),
+  prototype = list(lb = 0, ub = 0, level = 0.95),
+  validity = validate_wald
+)
+
+#' Find the two-sided normal critical value
+#' @param level Confidence level strictly between 0 and 1.
+#' @return A positive standard normal quantile.
+wald_critical <- function(level) {
+  if (!is.numeric(level) || length(level) != 1L ||
+      !is.finite(level) || level <= 0 || level >= 1) {
+    stop("Confidence level must be a finite number between 0 and 1.")
+  }
+  qnorm((1 - level) / 2, lower.tail = FALSE)
+}
+
+#' Construct a Wald confidence interval
+#' @param level Confidence level strictly between 0 and 1.
+#' @param mean Estimate at the center of the interval.
+#' @param sterr Nonnegative standard error of the estimate.
+#' @param lb,ub Lower and upper endpoints. Supply these together or provide
+#'   the mean and standard error instead.
+#' @return A validated waldCI object.
+make_wald_ci <- function(level, mean = NULL, sterr = NULL,
+                         lb = NULL, ub = NULL) {
+  critical <- wald_critical(level)
+  from_estimate <- !is.null(mean) || !is.null(sterr)
+  from_bounds <- !is.null(lb) || !is.null(ub)
+  if (from_estimate == from_bounds) {
+    stop("Supply either mean and sterr or lb and ub.")
+  }
+  if (from_estimate) {
+    if (!is.numeric(mean) || length(mean) != 1L || !is.finite(mean)) {
+      stop("Mean must be a finite number of length one.")
+    }
+    if (!is.numeric(sterr) || length(sterr) != 1L ||
+        !is.finite(sterr) || sterr < 0) {
+      stop("Standard error must be a finite, nonnegative number.")
+    }
+    half_width <- critical * sterr
+    lb <- mean - half_width
+    ub <- mean + half_width
+  }
+  new("waldCI", lb = lb, ub = ub, level = level)
+}
+```
+
+## (b) Accessors, setters, and interval methods
+
+Changing an endpoint keeps the other endpoint and confidence level fixed. Changing the mean shifts the interval. Changing the standard error or level keeps the center fixed, and a level change also preserves the standard error.
+
+```{r}
+#| label: wald-methods
+#' Read a waldCI endpoint, standard error, or confidence level
+#' @param x A waldCI object.
+#' @return The requested numeric quantity.
+setGeneric("lb", function(x) standardGeneric("lb"))
+setGeneric("ub", function(x) standardGeneric("ub"))
+setGeneric("sterr", function(x) standardGeneric("sterr"))
+setGeneric("level", function(x) standardGeneric("level"))
+
+setMethod("lb", "waldCI", function(x) x@lb)
+setMethod("ub", "waldCI", function(x) x@ub)
+setMethod("level", "waldCI", function(x) x@level)
+
+#' Recover the mean from the interval midpoint
+#' @param x A waldCI object.
+#' @param ... Unused arguments from the mean generic.
+#' @return The numeric midpoint.
+setMethod("mean", "waldCI", function(x, ...) lb(x) / 2 + ub(x) / 2)
+setMethod("sterr", "waldCI", function(x) {
+  (ub(x) / 2 - lb(x) / 2) / wald_critical(level(x))
+})
+
+#' Replace one quantity and rebuild a valid Wald interval
+#' @param x A waldCI object.
+#' @param value The replacement numeric quantity.
+#' @return A validated waldCI object.
+setGeneric("lb<-", function(x, value) standardGeneric("lb<-"))
+setGeneric("ub<-", function(x, value) standardGeneric("ub<-"))
+setGeneric("mean<-", function(x, value) standardGeneric("mean<-"))
+setGeneric("sterr<-", function(x, value) standardGeneric("sterr<-"))
+setGeneric("level<-", function(x, value) standardGeneric("level<-"))
+
+setReplaceMethod("lb", "waldCI", function(x, value) {
+  make_wald_ci(level(x), lb = value, ub = ub(x))
+})
+setReplaceMethod("ub", "waldCI", function(x, value) {
+  make_wald_ci(level(x), lb = lb(x), ub = value)
+})
+setReplaceMethod("mean", "waldCI", function(x, value) {
+  make_wald_ci(level(x), mean = value, sterr = sterr(x))
+})
+setReplaceMethod("sterr", "waldCI", function(x, value) {
+  make_wald_ci(level(x), mean = mean(x), sterr = value)
+})
+setReplaceMethod("level", "waldCI", function(x, value) {
+  make_wald_ci(value, mean = mean(x), sterr = sterr(x))
+})
+
+#' Print the confidence level, endpoints, mean, and standard error
+#' @param object A waldCI object.
+#' @return Displays the interval.
+setMethod("show", "waldCI", function(object) {
+  cat(sprintf(
+    "%.4g%% Wald CI: [%.4f, %.4f]\nMean: %.4f | SE: %.4f\n",
+    100 * level(object), lb(object), ub(object), mean(object), sterr(object)
+  ))
+})
+
+#' Extract both endpoints as a numeric vector
+#' @param x A waldCI object.
+#' @param ... Unused arguments from the coercion generic.
+#' @return The lower and upper bounds in that order.
+setMethod("as.numeric", "waldCI", function(x, ...) c(lb(x), ub(x)))
+
+#' Check whether values lie in a closed confidence interval
+#' @param x A waldCI object.
+#' @param value Numeric values to check.
+#' @return One logical value per input value.
+setGeneric("contains", function(x, value) standardGeneric("contains"))
+setMethod("contains", c("waldCI", "numeric"), function(x, value) {
+  lb(x) <= value & value <= ub(x)
+})
+
+#' Check whether two closed confidence intervals share a point
+#' @param x,y Two waldCI objects.
+#' @return A single logical value. Touching endpoints count as overlap.
+setGeneric("overlap", function(x, y) standardGeneric("overlap"))
+setMethod("overlap", c("waldCI", "waldCI"), function(x, y) {
+  max(lb(x), lb(y)) <= min(ub(x), ub(y))
+})
+
+#' Transform the bounds of a confidence interval
+#' @param x A waldCI object.
+#' @param fun A scalar-valued monotonic function on the interval.
+#' @return A waldCI with transformed bounds and the original confidence level.
+setGeneric("transformCI", function(x, fun) standardGeneric("transformCI"))
+setMethod("transformCI", c("waldCI", "function"), function(x, fun) {
+  warning("Only monotonic transformations on the interval are appropriate.",
+          call. = FALSE)
+  grid <- seq(lb(x), ub(x), length.out = 101)
+  transformed <- vapply(grid, fun, numeric(1))
+  if (any(!is.finite(transformed))) {
+    stop("The transformation must give finite values on the interval.")
+  }
+  changes <- diff(transformed)
+  if (any(changes > 0) && any(changes < 0)) {
+    stop("The transformation changes direction on the sampled grid.")
+  }
+
+  endpoints <- sort(transformed[c(1, length(transformed))])
+  make_wald_ci(level(x), lb = endpoints[1], ub = endpoints[2])
+})
+```
+
+The transformation checks 101 points for a change of direction. This can catch some nonmonotonic functions, but the caller still needs to know that the function is monotonic over the whole interval. For a decreasing function, the transformed endpoints switch order.
+
+## (c) Examples
+
+```{r}
+#| label: wald-examples
+ci1 <- make_wald_ci(0.95, lb = 17.2, ub = 24.7)
+ci2 <- make_wald_ci(0.99, mean = 13, sterr = 2.5)
+ci3 <- make_wald_ci(0.75, lb = 27.43, ub = 39.22)
+
+ci1
+ci2
+ci3
+as.numeric(ci1)
+as.numeric(ci2)
+as.numeric(ci3)
+lb(ci2)
+ub(ci2)
+mean(ci1)
+sterr(ci3)
+level(ci2)
+lb(ci2) <- 10.5
+mean(ci3) <- 34
+level(ci3) <- 0.8
+contains(ci1, 17)
+contains(ci3, 44)
+overlap(ci1, ci2)
+eci1 <- transformCI(ci1, sqrt)
+eci1
+mean(transformCI(ci2, log))
+```
+
+Neither point falls inside its interval. The updated second interval overlaps the first. After a transformation, the mean accessor gives the midpoint of the new bounds.
+
+## (d) Invalid inputs
+
+```{r}
+#| label: invalid-wald
+#' Run an invalid-input example and report the validation message
+#' @param code An expression expected to raise an error.
+#' @return The validation message or a note that the input was accepted.
+validation_result <- function(code) {
+  tryCatch({
+    force(code)
+    "Unexpectedly accepted"
+  }, error = conditionMessage)
+}
+
+validation_checks <- data.frame(
+  Example = c(
+    "Negative standard error", "Reversed bounds", "Infinite bound",
+    "Lower bound above upper bound", "Infinite upper bound",
+    "Missing mean", "Negative replacement standard error",
+    "Confidence level of 1"
+  ),
+  Result = c(
+    validation_result(make_wald_ci(0.95, mean = 10, sterr = -2)),
+    validation_result(make_wald_ci(0.95, lb = 12, ub = 10)),
+    validation_result(make_wald_ci(0.95, lb = 0, ub = Inf)),
+    validation_result(lb(ci1) <- 30),
+    validation_result(ub(ci1) <- Inf),
+    validation_result(mean(ci1) <- NA_real_),
+    validation_result(sterr(ci1) <- -1),
+    validation_result(level(ci1) <- 1)
+  )
+)
+knitr::kable(validation_checks)
+
+ci1
+```
+
+The table shows why each invalid input was rejected. The failed replacements leave the original interval intact.
+
+# Problem 2: Tennis with data.table
+
+## (a) Tournaments
+
+```{r}
+#| label: tennis-events
+library(data.table)
+
+data_dir <- "homework4_data"
+dir.create(data_dir, showWarnings = FALSE)
+tennis_file <- file.path(data_dir, "atp_matches_2019.csv")
+if (!file.exists(tennis_file)) {
+  download.file(
+    "https://raw.githubusercontent.com/azhou5849/tennis-atp-sackmann-data/master/atp_matches_2019.csv",
+    tennis_file, mode = "wb"
+  )
+}
+tennis <- fread(tennis_file)
+events <- unique(tennis[, .(tourney_id, tourney_level)])
+events[, .(
+  `Tournament IDs` = uniqueN(tourney_id),
+  `Davis Cup ties` = uniqueN(tourney_id[tourney_level == "D"]),
+  `Other events` = uniqueN(tourney_id[tourney_level != "D"])
+)] |> knitr::kable()
+```
+
+The file contains **128 tournament IDs**, including 60 Davis Cup ties and 68 other events.
+
+## (b) Players with multiple titles
+
+```{r}
+#| label: tennis-titles
+titles <- tennis[round == "F", .(titles = uniqueN(tourney_id)),
+                 by = .(winner_id, player = winner_name)]
+multiple_titles <- titles[titles > 1][order(-titles, player)]
+multiple_titles[, .(Player = player, Titles = titles)] |> knitr::kable()
+```
+
+Counting wins in singles finals, **`r nrow(multiple_titles)` players** won multiple titles. `r paste(titles[titles == max(titles), sort(player)], collapse = " and ")` led with **`r max(titles$titles)` each**.
+
+## (c) Aces and winning
+
+I compare ace counts within matches with both values recorded. The bootstrap resamples whole tournament IDs to keep matches within each event together.
+
+```{r}
+#| label: tennis-aces
+ace_matches <- tennis[complete.cases(w_ace, l_ace),
+                      .(tourney_id, w_ace, l_ace, gap = w_ace - l_ace)]
+ace_events <- ace_matches[, .(total_gap = sum(gap), matches = .N),
+                          by = tourney_id]
+set.seed(506)
+boot_gap <- replicate(2000, {
+  sample_events <- ace_events[sample.int(.N, .N, replace = TRUE)]
+  sample_events[, sum(total_gap) / sum(matches)]
+})
+ace_ci <- quantile(boot_gap, c(0.025, 0.975))
+ace_summary <- ace_matches[, .(
+  Matches = .N,
+  `Winner mean` = mean(w_ace),
+  `Loser mean` = mean(l_ace),
+  `Mean gap` = mean(gap),
+  `95% CI lower` = ace_ci[1],
+  `95% CI upper` = ace_ci[2]
+)]
+knitr::kable(ace_summary, digits = 2)
+```
+
+Winners averaged **`r sprintf("%.2f", ace_summary[["Mean gap"]])` more aces per match**. The tournament bootstrap interval (`r sprintf("%.2f to %.2f", ace_ci[1], ace_ci[2])`) lies above zero.
+
+## (d) Highest win rate
+
+```{r}
+#| label: tennis-win-rate
+results <- rbindlist(list(
+  tennis[, .(id = winner_id, player = winner_name, won = 1L)],
+  tennis[, .(id = loser_id, player = loser_name, won = 0L)]
+))
+win_rates <- results[, .(matches = .N, wins = sum(won)), by = .(id, player)]
+win_rates <- win_rates[matches >= 5][, rate := wins / matches]
+leaders <- win_rates[rate == max(rate)]
+leaders[, .(Player = player, Matches = matches, Wins = wins,
+            `Win rate` = sprintf("%.2f%%", 100 * rate))] |> knitr::kable()
+```
+
+**`r leaders$player`** led players with at least five matches, winning **`r leaders$wins` of `r leaders$matches` matches (`r sprintf("%.2f%%", 100 * leaders$rate)`)**.
+
+# Problem 3: COVID-19 trends with Plotly
+
+I use the 50 states and the New York Times seven-day averages, from January 2020 through March 2023. Dates before a state's first report count as zero for the period average.
+
+```{r}
+#| label: covid-setup
+#| warning: false
+library(plotly)
+
+covid_file <- file.path(data_dir, "us-states.csv")
+if (!file.exists(covid_file)) {
+  download.file(
+    "https://raw.githubusercontent.com/nytimes/covid-19-data/refs/heads/master/rolling-averages/us-states.csv",
+    covid_file, mode = "wb"
+  )
+}
+covid <- fread(covid_file, select = c("date", "state", "cases_avg",
+                                     "cases_avg_per_100k"))
+covid <- covid[state %in% state.name]
+covid[, date := as.Date(date)]
+setorder(covid, date)
+period_days <- as.integer(max(covid$date) - min(covid$date)) + 1L
+
+#' Set a common layout for the COVID-19 figures
+#' @param figure A Plotly figure.
+#' @param title Plot title.
+#' @param y_axis Plotly settings for the vertical axis.
+#' @param date_format Plotly date tick format.
+#' @return The formatted interactive plot.
+format_covid_plot <- function(figure, title, y_axis, date_format = "%b %Y") {
+  figure |>
+    layout(
+      title = list(text = title, x = 0.02, xanchor = "left",
+                   y = 0.98, yref = "container", yanchor = "top"),
+      font = list(family = "Arial, sans-serif", color = "#243343", size = 13),
+      margin = list(l = 75, r = 25, t = 96, b = 72),
+      paper_bgcolor = "white",
+      plot_bgcolor = "white",
+      xaxis = list(type = "date", title = "", tickformat = date_format,
+                   showgrid = FALSE),
+      yaxis = y_axis,
+      legend = list(orientation = "h", x = 0, y = 1.03,
+                    xanchor = "left", yanchor = "bottom"),
+      annotations = list(list(
+        text = "Source: The New York Times COVID-19 data",
+        x = 0, y = -0.17, xref = "paper", yref = "paper",
+        xanchor = "left", showarrow = FALSE, font = list(size = 11)
+      ))
+    ) |>
+    config(displaylogo = FALSE, locale = "en")
+}
+```
+
+## (a) Major and minor spikes
+
+I count a peak above 25,000 daily cases if it is the highest within six weeks on either side. Peaks at or above 100,000 count as major. The dashed lines mark those cutoffs.
+
+```{r}
+#| label: covid-peaks
+daily <- covid[, .(cases = sum(cases_avg)), by = date]
+daily[, week := date - (as.integer(date) + 3L) %% 7L]
+weekly <- daily[, .(cases = mean(cases), days = .N), by = week][days == 7]
+positions <- seq_len(nrow(weekly))
+weekly[, is_peak := vapply(positions, function(i) {
+  cases[i] == max(cases[abs(positions - i) <= 6L])
+}, logical(1))]
+peaks <- weekly[is_peak & cases > 25000]
+peaks[, type := fifelse(cases >= 100000, "Major", "Minor")]
+
+spike_plot <- plot_ly(height = 455) |>
+  add_lines(data = weekly[week >= as.Date("2020-03-02")],
+            x = ~week, y = ~cases, name = "Weekly trend",
+            line = list(color = "#34495E", width = 2.5),
+            hovertemplate = "Week of %{x|%b %d, %Y}<br>%{y:,.0f} cases/day<extra></extra>") |>
+  add_markers(data = peaks[type == "Major"], x = ~week, y = ~cases,
+              name = "Major peak", marker = list(color = "#007C91", size = 10),
+              hovertemplate = "%{x|%b %d, %Y}<br>%{y:,.0f} cases/day<extra>Major peak</extra>") |>
+  add_markers(data = peaks[type == "Minor"], x = ~week, y = ~cases,
+              name = "Minor peak", marker = list(color = "#BD5C27", size = 10),
+              hovertemplate = "%{x|%b %d, %Y}<br>%{y:,.0f} cases/day<extra>Minor peak</extra>") |>
+  format_covid_plot(
+    "Reported COVID-19 waves across 50 states",
+    list(title = "New cases per day (log scale)", type = "log",
+         tickvals = c(100, 1000, 10000, 25000, 100000, 1000000),
+         ticktext = c("100", "1,000", "10,000", "25,000", "100,000", "1,000,000"),
+         gridcolor = "#E7EDF2")
+  ) |>
+  layout(shapes = lapply(c(25000, 100000), function(cutoff) {
+    list(type = "line", xref = "paper", x0 = 0, x1 = 1,
+         y0 = cutoff, y1 = cutoff, layer = "below",
+         line = list(color = "#8D98A1", dash = "dash", width = 1))
+  }))
+spike_plot
+```
+
+I count **`r peaks[type == "Major", .N]` major and `r peaks[type == "Minor", .N]` minor peaks**. January 2022 stands out at about `r format(round(max(peaks$cases), -3), big.mark = ",", scientific = FALSE)` new cases per day.
+
+## (b) Highest and lowest overall rates
+
+```{r}
+#| label: covid-rates
+state_rates <- covid[, .(rate = sum(cases_avg_per_100k) / period_days),
+                     by = state][order(-rate)]
+extremes <- state_rates[c(1L, .N)]
+extremes[, .(State = state, `Mean daily cases per 100,000` = rate)] |>
+  knitr::kable(digits = 2)
+
+state_plot <- plot_ly(height = 455) |>
+  add_lines(data = covid[state == extremes$state[1]], x = ~date,
+            y = ~cases_avg_per_100k, name = extremes$state[1],
+            line = list(color = "#BD5C27", width = 2.4),
+            hovertemplate = "%{x|%b %d, %Y}<br>%{y:.1f} per 100,000") |>
+  add_lines(data = covid[state == extremes$state[2]], x = ~date,
+            y = ~cases_avg_per_100k, name = extremes$state[2],
+            line = list(color = "#007C91", width = 2.4),
+            hovertemplate = "%{x|%b %d, %Y}<br>%{y:.1f} per 100,000") |>
+  format_covid_plot(
+    "Rhode Island and Maine over time",
+    list(title = "Daily cases per 100,000", rangemode = "tozero",
+         gridcolor = "#E7EDF2")
+  )
+state_plot
+```
+
+Rhode Island had the highest mean daily rate and Maine the lowest. Rhode Island had stronger early waves and a sharp peak in January 2022. Maine's peak came in February and was much lower. The gap generally narrowed afterward.
+
+## (c) First five states with substantial outbreaks
+
+I use the first date the seven-day average reached 10 daily cases per 100,000. The markers show these crossings.
+
+```{r}
+#| label: covid-early
+first_crossings <- covid[cases_avg_per_100k >= 10, .SD[1L], by = state]
+early_states <- first_crossings[order(date, -cases_avg_per_100k)][1:5]
+early_states[, .(State = state, Date = date,
+                 `Daily cases per 100,000` = cases_avg_per_100k)] |>
+  knitr::kable(digits = 2)
+
+early_curves <- covid[
+  state %in% early_states$state &
+    date >= as.Date("2020-03-01") & date <= as.Date("2020-04-15")
+]
+palette <- c("#007C91", "#BD5C27", "#6455A0", "#A4365C", "#42743C")
+early_plot <- plot_ly(height = 470)
+for (i in seq_len(nrow(early_states))) {
+  crossing <- early_states[i]
+  state_data <- early_curves[state == crossing$state]
+  early_plot <- early_plot |>
+    add_lines(data = state_data, x = ~date, y = ~cases_avg_per_100k,
+              name = crossing$state, legendgroup = crossing$state,
+              line = list(color = palette[i], width = 2.5),
+              hovertemplate = "%{x|%b %d}<br>%{y:.1f} per 100,000") |>
+    add_markers(data = crossing, x = ~date, y = ~cases_avg_per_100k,
+                name = crossing$state, legendgroup = crossing$state,
+                showlegend = FALSE,
+                marker = list(color = palette[i], size = 10,
+                              line = list(color = "white", width = 1)),
+                hovertemplate = "First crossing: %{x|%b %d}<br>%{y:.1f} per 100,000")
+}
+early_plot |>
+  format_covid_plot(
+    "The first five states to cross the case-rate threshold",
+    list(title = "Daily cases per 100,000", rangemode = "tozero",
+         gridcolor = "#E7EDF2"),
+    date_format = "%b %d"
+  ) |>
+  layout(shapes = list(list(
+    type = "line", xref = "paper", x0 = 0, x1 = 1, y0 = 10, y1 = 10,
+    layer = "below", line = list(color = "#8D98A1", dash = "dash", width = 1)
+  )))
+```
+
+New York crossed first on March 22, followed by New Jersey on March 27 and Massachusetts on March 30. Louisiana and Connecticut both crossed on March 31. These dates reflect reported cases and depend on the cutoff.
+
+# Sources and acknowledgments
+
+-   ChatGPT checked the code style and helped with drafting explanations.

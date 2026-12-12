@@ -1,0 +1,394 @@
+---
+title: "DATASCI 506 Homework Set 4"
+format:
+  html:
+    code-fold: true
+    embed-resources: true
+execute:
+  message: false
+  warning: false
+---
+
+Repository: [DATASCI-506](https://github.com/tekatoncat/DATASCI-506)
+
+# Problem 1: Tidyverse - New Zealand
+
+## (a) Votes by year and type
+
+```{r}
+#| label: setup
+library(tidyverse)
+invisible(Sys.setlocale("LC_TIME", "C"))
+options(width = 100)
+knitr::opts_chunk$set(fig.width = 8.5, fig.height = 5, dpi = 300)
+
+data_dir <- "homework4_data"
+dir.create(data_dir, showWarnings = FALSE)
+data_sources <- tribble(
+  ~file, ~url,
+  "nzge.rds",
+  "https://phuongov.github.io/stats506-f26/data_f26/nzge.rds",
+  "atp_matches_2019.csv",
+  "https://raw.githubusercontent.com/azhou5849/tennis-atp-sackmann-data/master/atp_matches_2019.csv",
+  "us-states.csv",
+  "https://raw.githubusercontent.com/nytimes/covid-19-data/refs/heads/master/rolling-averages/us-states.csv"
+)
+walk2(data_sources$file, data_sources$url, ~ {
+  destination <- file.path(data_dir, .x)
+  if (!file.exists(destination)) {
+    download.file(.y, destination, mode = "wb")
+  }
+})
+
+nzge <- readRDS(file.path(data_dir, "nzge.rds")) |> as_tibble()
+vote_totals <- nzge |>
+  group_by(election_year, voting_type) |>
+  summarise(votes = sum(votes), .groups = "drop") |>
+  arrange(desc(votes))
+
+vote_totals |>
+  mutate(votes = scales::comma(votes)) |>
+  knitr::kable(col.names = c("Year", "Vote type", "Votes"), align = "rlr")
+```
+
+These totals include informal votes. Candidate and Party votes are counted separately throughout.
+
+## (b) Candidate vote shares in 2014
+
+I exclude informal ballots when calculating vote shares. Independents remain a separate affiliation.
+
+```{r}
+#| label: candidate-shares
+valid_votes <- nzge |> filter(!str_detect(party, "^Informal"))
+
+candidate_2014 <- valid_votes |>
+  filter(election_year == 2014, voting_type == "Candidate") |>
+  group_by(party) |>
+  summarise(votes = sum(votes), .groups = "drop") |>
+  mutate(share = votes / sum(votes)) |>
+  arrange(desc(share))
+
+candidate_2014 |>
+  mutate(votes = scales::comma(votes), share = scales::percent(share, accuracy = 0.01)) |>
+  knitr::kable(col.names = c("Party / affiliation", "Votes", "Vote share"), align = "lrr")
+```
+
+The National Party leads with `r scales::percent(candidate_2014$share[1], accuracy = 0.01)` of valid Candidate votes.
+
+## (c) Winning parties by year
+
+I identify the party with the largest nationwide vote total for each election type.
+
+```{r}
+#| label: election-winners
+election_winners <- valid_votes |>
+  group_by(election_year, voting_type, party) |>
+  summarise(votes = sum(votes), .groups = "drop") |>
+  group_by(election_year, voting_type) |>
+  slice_max(votes, n = 1) |>
+  ungroup() |>
+  select(election_year, voting_type, party) |>
+  pivot_wider(names_from = voting_type, values_from = party) |>
+  arrange(election_year)
+
+election_winners |>
+  knitr::kable(col.names = c("Year", "Candidate vote winner", "Party vote winner"))
+```
+
+# Problem 2: Tidyverse - Tennis
+
+## (a) Number of tournaments
+
+```{r}
+#| label: tournament-count
+tennis <- read_csv(file.path(data_dir, "atp_matches_2019.csv"), show_col_types = FALSE)
+
+tournaments <- tennis |> distinct(tourney_id, tourney_name, tourney_level)
+tournament_count <- tournaments |> summarise(tournaments = n_distinct(tourney_id))
+
+tournament_count |> knitr::kable(col.names = "Tournament IDs")
+
+tournaments |>
+  count(tourney_level, name = "events") |>
+  mutate(category = recode(tourney_level,
+    A = "ATP tour / other events", D = "Davis Cup ties",
+    F = "Tour finals", G = "Grand Slams", M = "Masters"
+  )) |>
+  select(category, events) |>
+  knitr::kable(col.names = c("Category", "Events"))
+```
+
+The 2019 file contains **`r tournament_count$tournaments` distinct tournament IDs**. This includes 60 Davis Cup ties and 68 other events.
+
+## (b) Players with multiple titles
+
+I count a title for each win in a final. Team events without an individual final do not contribute titles.
+
+```{r}
+#| label: multiple-titles
+titles <- tennis |>
+  filter(round == "F") |>
+  count(winner_id, winner_name, name = "titles", sort = TRUE)
+
+multiple_champions <- titles |> filter(titles > 1)
+title_leaders <- titles |> slice_max(titles, n = 1)
+
+multiple_champions |>
+  select(winner_name, titles) |>
+  knitr::kable(col.names = c("Player", "Tournament titles"))
+```
+
+**`r nrow(multiple_champions)` players** won more than one tournament. `r paste(title_leaders$winner_name, collapse = " and ")` had the most, with **`r max(titles$titles)` titles each**.
+
+## (c) Aces and winning
+
+I compare the winner and loser within each match, keeping matches with both ace counts recorded. A bootstrap interval summarizes the average paired difference.
+
+```{r}
+#| label: ace-comparison
+ace_pairs <- tennis |>
+  select(w_ace, l_ace) |>
+  drop_na() |>
+  mutate(difference = w_ace - l_ace)
+
+set.seed(506)
+bootstrap_gaps <- map_dbl(seq_len(2000), ~ ace_pairs |>
+  slice_sample(prop = 1, replace = TRUE) |>
+  summarise(gap = mean(difference)) |>
+  pull(gap)
+)
+
+ace_summary <- ace_pairs |>
+  summarise(
+    matches = n(),
+    winner_mean = mean(w_ace),
+    loser_mean = mean(l_ace),
+    mean_gap = mean(difference),
+    lower = quantile(bootstrap_gaps, 0.025),
+    upper = quantile(bootstrap_gaps, 0.975)
+  )
+
+ace_summary |>
+  knitr::kable(digits = 2, col.names = c(
+    "Matches", "Winner mean", "Loser mean", "Mean difference", "95% CI lower", "95% CI upper"
+  ))
+
+ace_pairs |>
+  summarise(
+    `Winner has more` = mean(difference > 0),
+    `Equal aces` = mean(difference == 0),
+    `Loser has more` = mean(difference < 0)
+  ) |>
+  mutate(across(everything(), ~ scales::percent(.x, accuracy = 0.1))) |>
+  knitr::kable()
+```
+
+Winners average **`r round(ace_summary$mean_gap, 2)` more aces per match**, with a 95% bootstrap interval of `r round(ace_summary$lower, 2)` to `r round(ace_summary$upper, 2)`. This supports an association between more aces and winning. The interval treats matches as independent; the same players can appear repeatedly.
+
+## (d) Highest win rate
+
+```{r}
+#| label: player-win-rates
+player_results <- bind_rows(
+  tennis |> transmute(player_id = winner_id, player = winner_name, won = 1L),
+  tennis |> transmute(player_id = loser_id, player = loser_name, won = 0L)
+)
+
+win_rates <- player_results |>
+  group_by(player_id, player) |>
+  summarise(matches = n(), wins = sum(won), .groups = "drop") |>
+  filter(matches >= 5) |>
+  mutate(win_rate = wins / matches)
+
+best_rate <- win_rates |> slice_max(win_rate, n = 1)
+
+best_rate |>
+  select(player, matches, wins, win_rate) |>
+  mutate(win_rate = scales::percent(win_rate, accuracy = 0.01)) |>
+  knitr::kable(col.names = c("Player", "Matches", "Wins", "Win rate"))
+```
+
+**`r best_rate$player`** has the highest win rate among players with at least five matches: `r best_rate$wins` wins in `r best_rate$matches` matches, or **`r scales::percent(best_rate$win_rate, accuracy = 0.01)`**.
+
+# Problem 3: Visualization
+
+I use the 50 states from January 21, 2020 through March 23, 2023. The curves use the NYTimes seven-day case averages; dates before a state's first record are filled with zero reported cases.
+
+```{r}
+#| label: covid-setup
+covid <- read_csv(file.path(data_dir, "us-states.csv"), show_col_types = FALSE) |>
+  filter(state %in% state.name) |>
+  select(date, state, cases, cases_avg, cases_avg_per_100k) |>
+  complete(
+    state, date = seq(min(date), max(date), by = "day"),
+    fill = list(cases = 0, cases_avg = 0, cases_avg_per_100k = 0)
+  )
+
+theme_set(theme_minimal(base_size = 12) + theme(
+  plot.background = element_rect(fill = "white", color = NA),
+  panel.grid.minor = element_blank(),
+  panel.grid.major.y = element_line(color = "grey90"),
+  panel.grid.major.x = element_blank(),
+  plot.title = element_text(face = "bold", size = 16),
+  plot.subtitle = element_text(color = "grey35", margin = margin(b = 12)),
+  plot.caption = element_text(color = "grey40", hjust = 0, margin = margin(t = 12)),
+  legend.position = "top",
+  plot.margin = margin(12, 15, 12, 12)
+))
+```
+
+## (a) Major and minor spikes
+
+I count a spike when the weekly average exceeds 25,000 daily cases and is the highest within six weeks on either side. Peaks of at least 100,000 are major; the remaining peaks are minor.
+
+```{r}
+#| label: covid-spikes
+#| fig-height: 5.2
+#| fig-alt: "Reported cases across 50 states, with eight peaks marked: four major and four minor."
+#' Locate peaks within a symmetric window
+#' @param values Numeric vector ordered by time.
+#' @param radius Number of observations to compare on each side.
+#' @return Logical vector indicating local maxima.
+local_peaks <- function(values, radius = 6) {
+  positions <- seq_along(values)
+  map_lgl(positions, ~ values[.x] == max(values[abs(positions - .x) <= radius]))
+}
+
+weekly_cases <- covid |>
+  group_by(date) |>
+  summarise(cases = sum(cases_avg), .groups = "drop") |>
+  mutate(week = floor_date(date, "week", week_start = 1)) |>
+  group_by(week) |>
+  summarise(cases = mean(cases), days = n(), .groups = "drop") |>
+  filter(days == 7)
+
+peaks <- weekly_cases |>
+  filter(local_peaks(cases), cases > 25000) |>
+  mutate(size = if_else(cases >= 100000, "Major", "Minor"))
+
+spike_plot <- weekly_cases |>
+  filter(week >= as.Date("2020-03-02")) |>
+  ggplot(aes(week, cases)) +
+  geom_hline(yintercept = c(25000, 100000), color = "grey75", linetype = "dashed") +
+  geom_line(color = "grey25", linewidth = 0.8) +
+  geom_point(data = peaks, aes(color = size), size = 3) +
+  geom_text(data = peaks, aes(label = format(week, "%b\n%Y")),
+    vjust = -0.8, size = 3.2, lineheight = 0.95) +
+  scale_color_manual(values = c(Major = "#176B87", Minor = "#C36428"), name = NULL) +
+  scale_y_log10(
+    breaks = c(1000, 10000, 25000, 100000, 300000, 1000000),
+    labels = scales::comma,
+    expand = expansion(mult = c(0.04, 0.2))
+  ) +
+  scale_x_date(date_breaks = "6 months", date_labels = "%b %Y") +
+  labs(
+    title = "Eight distinct peaks in reported COVID-19 cases",
+    subtitle = "Weekly means of seven-day averages across 50 states",
+    x = NULL, y = "New cases per day (log scale)",
+    caption = "Source: The New York Times. Dashed lines mark 25,000 and 100,000 cases per day."
+  )
+spike_plot
+ggsave(file.path(data_dir, "covid-spikes.png"), spike_plot, width = 8.5, height = 5.2, dpi = 300)
+
+peaks |>
+  transmute(`Week beginning` = week, Type = size, `Daily cases` = scales::comma(round(cases))) |>
+  knitr::kable()
+```
+
+Under this definition, there are **`r sum(peaks$size == "Major")` major and `r sum(peaks$size == "Minor")` minor spikes**. The largest occurs in January 2022, reaching about `r scales::comma(round(max(peaks$cases), -3))` daily cases. Nearby bumps in the same wave are counted together.
+
+## (b) Highest and lowest overall rates
+
+I rank states by their mean daily case rate per 100,000 over the full period, using the provided seven-day averages.
+
+```{r}
+#| label: covid-state-comparison
+#| fig-height: 5
+#| fig-alt: "Rhode Island and Maine case rates over time. Rhode Island has a much larger January 2022 peak and higher overall daily rate."
+overall_rates <- covid |>
+  group_by(state) |>
+  summarise(mean_rate = mean(cases_avg_per_100k), .groups = "drop") |>
+  arrange(desc(mean_rate))
+
+extreme_states <- bind_rows(
+  overall_rates |> slice_head(n = 1) |> mutate(position = "Highest"),
+  overall_rates |> slice_tail(n = 1) |> mutate(position = "Lowest")
+)
+
+extreme_states |>
+  select(position, state, mean_rate) |>
+  knitr::kable(digits = 2, col.names = c("Overall rank", "State", "Mean daily cases per 100,000"))
+
+state_plot <- covid |>
+  semi_join(extreme_states, by = "state") |>
+  ggplot(aes(date, cases_avg_per_100k, color = state)) +
+  geom_line(linewidth = 0.8) +
+  scale_color_manual(values = c("Rhode Island" = "#B64D35", "Maine" = "#176B87"), name = NULL) +
+  scale_x_date(date_breaks = "6 months", date_labels = "%b %Y") +
+  scale_y_continuous(labels = scales::comma, expand = expansion(mult = c(0, 0.06))) +
+  labs(
+    title = "Rhode Island's case rate exceeds Maine's overall",
+    subtitle = "Seven-day average of daily reported cases per 100,000 residents",
+    x = NULL, y = "Daily cases per 100,000",
+    caption = "Source: The New York Times. Same time period and population scale for both states."
+  )
+state_plot
+ggsave(file.path(data_dir, "covid-state-comparison.png"), state_plot, width = 8.5, height = 5, dpi = 300)
+```
+
+**Rhode Island** has the highest overall rate and **Maine** the lowest. Rhode Island shows stronger waves in spring 2020 and winter 2020-2021, while Maine remains relatively low early on. Rhode Island peaks in January 2022; Maine's much lower peak follows in February. Maine's later waves narrow the gap.
+
+## (c) First five states with substantial outbreaks
+
+I define substantial spread as a seven-day average of at least **10 new cases per 100,000 per day**. I rank states by the first date they reach this threshold.
+
+```{r}
+#| label: covid-early-states
+#| fig-height: 7.5
+#| fig-alt: "Five panels show New York, New Jersey, Massachusetts, Louisiana and Connecticut crossing 10 daily cases per 100,000 in late March 2020."
+first_crossings <- covid |>
+  filter(cases_avg_per_100k >= 10) |>
+  group_by(state) |>
+  slice_min(date, n = 1) |>
+  ungroup() |>
+  arrange(date, desc(cases_avg_per_100k))
+
+early_states <- first_crossings |>
+  slice_head(n = 5) |>
+  mutate(state = factor(state, levels = state))
+
+early_states |>
+  select(state, date, cases_avg_per_100k) |>
+  knitr::kable(digits = 2, col.names = c("State", "First threshold date", "Daily cases per 100,000"))
+
+early_plot <- covid |>
+  filter(date >= as.Date("2020-03-01"), date <= as.Date("2020-04-15")) |>
+  semi_join(early_states, by = "state") |>
+  mutate(state = factor(state, levels = early_states$state)) |>
+  ggplot(aes(date, cases_avg_per_100k)) +
+  geom_hline(yintercept = 10, color = "grey55", linetype = "dashed") +
+  geom_line(color = "#176B87", linewidth = 0.85) +
+  geom_point(data = early_states, aes(date, cases_avg_per_100k),
+    color = "#C36428", size = 2.4) +
+  geom_text(data = early_states,
+    aes(date, cases_avg_per_100k, label = format(date, "%b %d")),
+    hjust = 1.15, vjust = -0.7, size = 3.2) +
+  facet_wrap(~state, ncol = 1) +
+  scale_x_date(date_breaks = "2 weeks", date_labels = "%b %d") +
+  scale_y_continuous(breaks = c(0, 10, 30, 50), expand = expansion(mult = c(0, 0.08))) +
+  labs(
+    title = "Five states reach a substantial case rate first",
+    subtitle = "Points mark the first crossing of 10 daily cases per 100,000",
+    x = NULL, y = "Daily cases per 100,000 (seven-day average)",
+    caption = "Source: The New York Times. Dashed line: 10 cases per 100,000 per day."
+  ) +
+  theme(strip.text = element_text(face = "bold", hjust = 0), panel.spacing = unit(0.8, "lines"))
+early_plot
+ggsave(file.path(data_dir, "covid-early-states.png"), early_plot, width = 8.5, height = 7.5, dpi = 300)
+```
+
+The first five are **New York (March 22), New Jersey (March 27), Massachusetts (March 30), Louisiana and Connecticut (both March 31)**. New York rises earliest and most sharply. These dates describe reported outbreaks under the chosen threshold; limited early testing affects how soon an outbreak appears in the data.
+
+# Sources and acknowledgments
+
+- ChatGPT assisted with reviewing the code style, and drafting explanations.

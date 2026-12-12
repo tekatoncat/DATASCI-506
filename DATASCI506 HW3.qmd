@@ -1,0 +1,774 @@
+---
+title: "STAT 506 Problem Set 3"
+format:
+  html:
+    code-fold: true
+    embed-resources: true
+---
+
+Repository: [DATASCI-506](https://github.com/tekatoncat/DATASCI-506)
+
+# Problem 1: NHANES Audiometry
+
+## (a) Data source, import, and merge
+
+Data sources: NHANES 2015–2016 [Audiometry](https://wwwn.cdc.gov/Nchs/Data/Nhanes/Public/2015/DataFiles/AUX_I.htm) and [Demographics](https://wwwn.cdc.gov/Nchs/Data/Nhanes/Public/2015/DataFiles/DEMO_I.htm). I match the two files using respondent IDs and keep the matched records.
+
+```{r}
+#| label: import-nhanes
+options(width = 100)
+
+# Use the project library if RSQLite was installed locally.
+if (dir.exists("homework3_library")) {
+  .libPaths(c("homework3_library", .libPaths()))
+}
+
+data_dir <- "homework3_data"
+dir.create(data_dir, showWarnings = FALSE)
+nhanes_base <- "https://wwwn.cdc.gov/Nchs/Data/Nhanes/Public/2015/DataFiles/"
+for (filename in c("AUX_I.xpt", "DEMO_I.xpt")) {
+  destination <- file.path(data_dir, filename)
+  if (!file.exists(destination)) {
+    download.file(paste0(nhanes_base, filename), destination, mode = "wb")
+  }
+}
+
+aux <- as.data.frame(haven::read_xpt(file.path(data_dir, "AUX_I.xpt")))
+demo <- as.data.frame(haven::read_xpt(file.path(data_dir, "DEMO_I.xpt")))
+stopifnot(!anyDuplicated(aux$SEQN), !anyDuplicated(demo$SEQN))
+
+nhanes <- merge(aux, demo, by = "SEQN", all = FALSE)
+dim(nhanes)
+```
+
+The merge retains `r nrow(nhanes)` respondents and `r ncol(nhanes)` variables.
+
+## (b) Cleaning and coding
+
+I label the gender and citizenship categories and treat nonresponses as missing. The children count is treated as continuous, with 3 representing three or more children.
+
+Income codes 1–10, 14, and 15 form twelve increasing brackets. Codes 12 (at least USD 20,000) and 13 (under USD 20,000) overlap these brackets, so the original codes cannot be used directly as a continuous variable. Codes 77 and 99 represent missing responses.
+
+I retain the reported income categories and score the twelve detailed brackets from 1 to 12. The broad categories have no score and are excluded from models using income. The income coefficient measures a change per bracket step.
+
+```{r}
+#| label: clean-nhanes
+nhanes$gender <- factor(
+  nhanes$RIAGENDR,
+  levels = c(1, 2), labels = c("Male", "Female")
+)
+nhanes$citizenship <- factor(
+  nhanes$DMDCITZN,
+  levels = c(1, 2), labels = c("Citizen", "Noncitizen")
+)
+nhanes$children <- as.numeric(nhanes$DMDHHSZA)
+nhanes$children[!nhanes$children %in% 0:3] <- NA_real_
+
+detailed_codes <- c(1:10, 14, 15)
+income_labels <- c(
+  "$0-4,999", "$5,000-9,999", "$10,000-14,999", "$15,000-19,999",
+  "$20,000-24,999", "$25,000-34,999", "$35,000-44,999", "$45,000-54,999",
+  "$55,000-64,999", "$65,000-74,999", "$75,000-99,999", "$100,000 or more"
+)
+nhanes$income_reported <- factor(
+  nhanes$INDHHIN2,
+  levels = c(detailed_codes, 12, 13),
+  labels = c(income_labels, "$20,000 or more (broad)", "Under $20,000 (broad)")
+)
+nhanes$income_band <- factor(
+  nhanes$INDHHIN2, levels = detailed_codes,
+  labels = income_labels, ordered = TRUE
+)
+nhanes$income_score <- as.numeric(nhanes$income_band)
+
+nhanes$right_width <- as.numeric(nhanes$AUXTWIDR)
+nhanes$left_width <- as.numeric(nhanes$AUXTWIDL)
+width_codes <- c(555, 777, 888)
+nhanes$right_width[nhanes$right_width %in% width_codes] <- NA_real_
+nhanes$left_width[nhanes$left_width %in% width_codes] <- NA_real_
+
+income_coding <- data.frame(
+  Original_code = c(detailed_codes, 12, 13, 77, 99),
+  Reported_income = c(income_labels, "$20,000 or more (broad)",
+                      "Under $20,000 (broad)", "Refused", "Do not know"),
+  Continuous_score = c(1:12, NA, NA, NA, NA)
+)
+knitr::kable(income_coding, row.names = FALSE, caption = "Income coding")
+
+clean_variables <- c(
+  "gender", "citizenship", "children", "income_reported", "income_score",
+  "right_width", "left_width"
+)
+missing_summary <- data.frame(
+  Variable = clean_variables,
+  Missing = vapply(nhanes[clean_variables], function(x) sum(is.na(x)), integer(1))
+)
+knitr::kable(missing_summary, row.names = FALSE,
+             caption = "Missing or unavailable values after cleaning")
+```
+
+There are `r sum(nhanes$INDHHIN2 %in% c(12, 13))` broad-income responses without a score. Width codes 555, 777, and 888 are also treated as missing.
+
+## (c) Four Poisson models
+
+Each Poisson model uses complete records, with Male and Citizen as reference groups. The regressions are unweighted, so the results describe this sample without adjustment for the NHANES survey design.
+
+```{r}
+#| label: fit-poisson-models
+models <- list(
+  `1R` = glm(right_width ~ gender, data = nhanes, family = poisson()),
+  `2R` = glm(
+    right_width ~ gender + citizenship + children + income_score,
+    data = nhanes, family = poisson()
+  ),
+  `1L` = glm(left_width ~ gender, data = nhanes, family = poisson()),
+  `2L` = glm(
+    left_width ~ gender + citizenship + children + income_score,
+    data = nhanes, family = poisson()
+  )
+)
+
+#' Summarize a Poisson model and an intercept-only fit on the same observations
+#'
+#' @param model A fitted Poisson glm with a log link.
+#' @return A data frame with sample size, McFadden pseudo-R-squared, AIC,
+#'   and Pearson dispersion.
+model_statistics <- function(model) {
+  null_model <- update(model, . ~ 1, data = model.frame(model))
+  data.frame(
+    N = nobs(model),
+    McFadden_R2 = 1 - as.numeric(logLik(model)) / as.numeric(logLik(null_model)),
+    AIC = AIC(model),
+    Pearson_dispersion = sum(residuals(model, type = "pearson")^2) /
+      df.residual(model)
+  )
+}
+
+term_names <- c(
+  "(Intercept)", "genderFemale", "citizenshipNoncitizen", "children", "income_score"
+)
+coefficient_table <- data.frame(
+  Term = c("Baseline mean (intercept)", "Female vs Male", "Noncitizen vs Citizen",
+           "Children aged 5 or younger", "Income score (one bracket step)")
+)
+critical <- qnorm(0.975)
+for (model_name in names(models)) {
+  model <- models[[model_name]]
+  estimates <- coef(model)
+  standard_errors <- sqrt(diag(vcov(model)))
+  cells <- sprintf(
+    "%.3f (%.3f, %.3f)",
+    exp(estimates), exp(estimates - critical * standard_errors),
+    exp(estimates + critical * standard_errors)
+  )
+  names(cells) <- names(estimates)
+  coefficient_table[[model_name]] <- unname(cells[term_names])
+}
+coefficient_table[is.na(coefficient_table)] <- "-"
+knitr::kable(
+  coefficient_table, row.names = FALSE,
+  caption = "Exponentiated Poisson coefficients with model-based 95% Wald intervals"
+)
+
+statistics_table <- do.call(rbind, lapply(models, model_statistics))
+statistics_table <- data.frame(Model = rownames(statistics_table), statistics_table,
+                               row.names = NULL)
+knitr::kable(
+  statistics_table, digits = c(0, 0, 5, 2, 2), row.names = FALSE,
+  caption = "Model sample sizes, McFadden pseudo-R-squared, AIC, and dispersion"
+)
+```
+
+The exponentiated slopes are IRRs; the exponentiated intercept gives the baseline expected width. I use McFadden's pseudo-$R^2$, $1-\ell_{\mathrm{model}}/\ell_{\mathrm{null}}$, with the null model fitted to the same records. Direct AIC comparisons require the same response and sample.
+
+## (d) Gender comparisons in model 2L
+
+### IRR comparison
+
+I use a two-sided Wald test of $H_0:\beta_{\mathrm{Female}}=0$, equivalent to a female-to-male IRR of one.
+
+```{r}
+#| label: gender-irr-test
+model_2l <- models[["2L"]]
+gender_beta <- coef(model_2l)["genderFemale"]
+gender_se <- sqrt(vcov(model_2l)["genderFemale", "genderFemale"])
+gender_z <- unname(gender_beta / gender_se)
+gender_p <- 2 * pnorm(-abs(gender_z))
+
+irr_test <- data.frame(
+  Comparison = "Female / Male",
+  IRR = unname(exp(gender_beta)),
+  Lower_95 = unname(exp(gender_beta - critical * gender_se)),
+  Upper_95 = unname(exp(gender_beta + critical * gender_se)),
+  z = gender_z,
+  p_value = format.pval(gender_p, digits = 3, eps = 1e-12)
+)
+knitr::kable(irr_test, digits = 4, row.names = FALSE,
+             caption = "Model 2L: two-sided test of the gender IRR")
+```
+
+Females have an estimated `r round(100 * (exp(gender_beta) - 1), 2)`% higher expected left-ear width after adjustment for the other covariates. The Poisson Wald test gives $z=$ `r round(gender_z, 3)` and $p=$ `r format.pval(gender_p, digits = 3)`, indicating a gender difference under the model's variance assumption.
+
+### Difference in predicted widths
+
+I predict each respondent's width twice, setting gender to Male and then Female while holding the other covariates fixed. A delta-method Wald test compares the two average predictions, accounting for their covariance.
+
+```{r}
+#| label: predicted-gender-difference
+#' Compare standardized male and female predictions from a log-link Poisson model
+#'
+#' @param model A fitted model whose gender factor has levels Male and Female.
+#' @param covariance A coefficient covariance matrix, in coefficient order.
+#' @return A list containing a table of average predicted widths and a two-sided
+#'   Wald test of their Female-minus-Male difference.
+gender_predictions <- function(model, covariance = vcov(model)) {
+  used_data <- model.frame(model)
+  genders <- c("Male", "Female")
+  estimates <- numeric(2)
+  gradients <- matrix(0, nrow = 2, ncol = length(coef(model)))
+
+  for (i in seq_along(genders)) {
+    new_data <- used_data
+    new_data$gender <- factor(rep(genders[i], nrow(new_data)), levels = genders)
+    design <- model.matrix(
+      delete.response(terms(model)), data = new_data,
+      contrasts.arg = model$contrasts, xlev = model$xlevels
+    )
+    predicted <- as.vector(exp(design %*% coef(model)))
+    estimates[i] <- mean(predicted)
+    gradients[i, ] <- colMeans(sweep(design, 1, predicted, "*"))
+  }
+
+  prediction_covariance <- gradients %*% covariance %*% t(gradients)
+  prediction_se <- sqrt(diag(prediction_covariance))
+  difference <- estimates[2] - estimates[1]
+  contrast <- c(-1, 1)
+  difference_se <- sqrt(as.numeric(
+    t(contrast) %*% prediction_covariance %*% contrast
+  ))
+  z <- difference / difference_se
+  cutoff <- qnorm(0.975)
+
+  list(
+    means = data.frame(
+      Gender = genders, Predicted_width = estimates, SE = prediction_se,
+      Lower_95 = estimates - cutoff * prediction_se,
+      Upper_95 = estimates + cutoff * prediction_se
+    ),
+    difference = data.frame(
+      Comparison = "Female - Male", Difference = difference, SE = difference_se,
+      Lower_95 = difference - cutoff * difference_se,
+      Upper_95 = difference + cutoff * difference_se,
+      z = z, p_value = 2 * pnorm(-abs(z))
+    )
+  )
+}
+
+predicted_gender <- gender_predictions(model_2l)
+knitr::kable(predicted_gender$means, digits = 3, row.names = FALSE,
+             caption = "Model 2L: average predicted widths on a common covariate distribution")
+prediction_test <- predicted_gender$difference
+prediction_display <- prediction_test
+prediction_display$p_value <- format.pval(prediction_test$p_value, digits = 3)
+knitr::kable(prediction_display, digits = 4, row.names = FALSE,
+             caption = "Model 2L: response-scale Wald test of equal predicted widths")
+```
+
+Average predicted widths are `r round(predicted_gender$means$Predicted_width[1], 3)` for males and `r round(predicted_gender$means$Predicted_width[2], 3)` for females. The difference is `r round(prediction_test$Difference, 3)` ($z=$ `r round(prediction_test$z, 3)`, $p=$ `r format.pval(prediction_test$p_value, digits = 3)`), significant at 0.05 under the Poisson assumptions.
+
+### Sensitivity to the Poisson variance assumption
+
+Model 2L has Pearson dispersion `r round(sum(residuals(model_2l, type = "pearson")^2) / df.residual(model_2l), 2)`, compared with the Poisson assumption of one. I repeat both tests using HC0 robust standard errors.
+
+```{r}
+#| label: robust-gender-tests
+robust_covariance <- sandwich::vcovHC(model_2l, type = "HC0")
+robust_gender_se <- sqrt(robust_covariance["genderFemale", "genderFemale"])
+robust_gender_z <- unname(gender_beta / robust_gender_se)
+robust_irr_p <- 2 * pnorm(-abs(robust_gender_z))
+robust_prediction <- gender_predictions(model_2l, robust_covariance)$difference
+
+robust_tests <- data.frame(
+  Test = c("Female / Male IRR = 1", "Female - Male predicted width = 0"),
+  Estimate = c(unname(exp(gender_beta)), robust_prediction$Difference),
+  Lower_95 = c(unname(exp(gender_beta - critical * robust_gender_se)),
+               robust_prediction$Lower_95),
+  Upper_95 = c(unname(exp(gender_beta + critical * robust_gender_se)),
+               robust_prediction$Upper_95),
+  z = c(robust_gender_z, robust_prediction$z),
+  p_value = c(robust_irr_p, robust_prediction$p_value)
+)
+knitr::kable(robust_tests, digits = 4, row.names = FALSE,
+             caption = "Model 2L: gender comparisons using HC0 sandwich standard errors")
+```
+
+Neither comparison remains significant with robust standard errors: $p=$ `r round(robust_irr_p, 3)` for the IRR and $p=$ `r round(robust_prediction$p_value, 3)` for the predicted difference. The original significance depends strongly on the Poisson variance assumption. HC0 allows overdispersion but does not adjust for survey clustering.
+
+# Problem 2: Sakila
+
+## (a) Database and comparison setup
+
+Data source: [Sakila SQLite](https://github.com/bradleygrant/sakila-sqlite3). All queries use the underlying tables.
+
+For each question, I compare SQL extraction followed by base R calculations with a single SQL query. Both timings include extraction and calculation on the same open connection.
+
+```{r}
+#| label: connect-sakila
+database_path <- file.path(data_dir, "sakila_master.db")
+if (!file.exists(database_path)) {
+  download.file(
+    "https://raw.githubusercontent.com/bradleygrant/sakila-sqlite3/main/sakila_master.db",
+    database_path, mode = "wb"
+  )
+}
+sakila <- DBI::dbConnect(
+  RSQLite::SQLite(), database_path, flags = RSQLite::SQLITE_RO
+)
+```
+
+## (b) Customers and active percentage by store
+
+### SQL extraction followed by R
+
+```{r}
+#| label: store-r
+#' Count customers and calculate active percentages for each Sakila store
+#'
+#' @param connection An open DBI connection to Sakila.
+#' @return A data frame with store ID, customer count, and active percentage.
+store_in_r <- function(connection) {
+  stores <- DBI::dbGetQuery(connection, "SELECT store_id FROM store")
+  customers <- DBI::dbGetQuery(
+    connection, "SELECT store_id, active FROM customer"
+  )
+  counts <- aggregate(
+    list(customers = rep(1L, nrow(customers)), active = as.integer(customers$active == "1")),
+    by = list(store_id = customers$store_id), FUN = sum
+  )
+  result <- merge(stores, counts, by = "store_id", all.x = TRUE)
+  result$customers[is.na(result$customers)] <- 0
+  result$active[is.na(result$active)] <- 0
+  result$active_pct <- ifelse(
+    result$customers > 0, 100 * result$active / result$customers, NA_real_
+  )
+  result <- result[order(result$store_id), c("store_id", "customers", "active_pct")]
+  rownames(result) <- NULL
+  result
+}
+store_r <- store_in_r(sakila)
+knitr::kable(store_r, digits = 2, row.names = FALSE,
+             caption = "Customers and percentage active by store: R approach")
+```
+
+### Single SQL query
+
+```{r}
+#| label: store-sql
+store_query <- "
+SELECT s.store_id,
+       COUNT(c.customer_id) AS customers,
+       100.0 * SUM(CASE WHEN c.active = 1 THEN 1 ELSE 0 END)
+         / NULLIF(COUNT(c.customer_id), 0) AS active_pct
+FROM store AS s
+LEFT JOIN customer AS c ON s.store_id = c.store_id
+GROUP BY s.store_id
+ORDER BY s.store_id;
+"
+store_sql <- DBI::dbGetQuery(sakila, store_query)
+knitr::kable(store_sql, digits = 2, row.names = FALSE,
+             caption = "Customers and percentage active by store: SQL approach")
+stopifnot(isTRUE(all.equal(store_r, store_sql, check.attributes = FALSE)))
+```
+
+Active percentages use all customers in each store as the denominator.
+
+### Timing comparison
+
+```{r}
+#| label: store-timing
+set.seed(506)
+store_benchmark <- microbenchmark::microbenchmark(
+  R = store_in_r(sakila),
+  SQL = DBI::dbGetQuery(sakila, store_query),
+  times = 50L, unit = "ms"
+)
+store_timing <- summary(store_benchmark, unit = "ms")
+knitr::kable(store_timing[c("expr", "lq", "median", "uq", "neval")],
+             digits = 3, row.names = FALSE,
+             caption = "Customer query timing in milliseconds: 50 runs per approach")
+```
+
+The R version takes `r round(store_timing$median[store_timing$expr == "R"], 3)` ms at the median, compared with `r round(store_timing$median[store_timing$expr == "SQL"], 3)` ms for SQL. The results agree.
+
+## (c) Staff names and countries
+
+### SQL extraction followed by R
+
+I join staff to addresses, cities, and countries using their IDs.
+
+```{r}
+#| label: staff-r
+#' Join staff members to their countries using base R
+#'
+#' @param connection An open DBI connection to Sakila.
+#' @return A data frame with staff ID, full name, and country, ordered by staff ID.
+staff_in_r <- function(connection) {
+  staff <- DBI::dbGetQuery(
+    connection, "SELECT staff_id, first_name, last_name, address_id FROM staff"
+  )
+  addresses <- DBI::dbGetQuery(connection, "SELECT address_id, city_id FROM address")
+  cities <- DBI::dbGetQuery(connection, "SELECT city_id, country_id FROM city")
+  countries <- DBI::dbGetQuery(connection, "SELECT country_id, country FROM country")
+  result <- merge(staff, addresses, by = "address_id")
+  result <- merge(result, cities, by = "city_id")
+  result <- merge(result, countries, by = "country_id")
+  result$name <- paste(result$first_name, result$last_name)
+  result <- result[order(result$staff_id), c("staff_id", "name", "country")]
+  rownames(result) <- NULL
+  result
+}
+staff_r <- staff_in_r(sakila)
+knitr::kable(staff_r, row.names = FALSE, caption = "Staff names and countries: R approach")
+```
+
+### Single SQL query
+
+```{r}
+#| label: staff-sql
+staff_query <- "
+SELECT s.staff_id, s.first_name || ' ' || s.last_name AS name, co.country
+FROM staff AS s
+JOIN address AS a ON s.address_id = a.address_id
+JOIN city AS ci ON a.city_id = ci.city_id
+JOIN country AS co ON ci.country_id = co.country_id
+ORDER BY s.staff_id;
+"
+staff_sql <- DBI::dbGetQuery(sakila, staff_query)
+knitr::kable(staff_sql, row.names = FALSE, caption = "Staff names and countries: SQL approach")
+stopifnot(isTRUE(all.equal(staff_r, staff_sql, check.attributes = FALSE)))
+```
+
+### Timing comparison
+
+```{r}
+#| label: staff-timing
+staff_benchmark <- microbenchmark::microbenchmark(
+  R = staff_in_r(sakila),
+  SQL = DBI::dbGetQuery(sakila, staff_query),
+  times = 50L, unit = "ms"
+)
+staff_timing <- summary(staff_benchmark, unit = "ms")
+knitr::kable(staff_timing[c("expr", "lq", "median", "uq", "neval")],
+             digits = 3, row.names = FALSE,
+             caption = "Staff query timing in milliseconds: 50 runs per approach")
+```
+
+Median times are `r round(staff_timing$median[staff_timing$expr == "R"], 3)` ms for R and `r round(staff_timing$median[staff_timing$expr == "SQL"], 3)` ms for SQL.
+
+## (d) Film with the greatest rental revenue
+
+I find the film with the highest total rental revenue by linking payments to films through rentals and inventory. I total payments in cents across all copies and stores and keep every film tied for the maximum.
+
+### SQL extraction followed by R
+
+```{r}
+#| label: film-r
+#' Find all films with the greatest total attributable rental revenue using R
+#'
+#' @param connection An open DBI connection to Sakila.
+#' @return A data frame with film ID, title, and revenue in USD, ordered by title.
+film_in_r <- function(connection) {
+  payments <- DBI::dbGetQuery(connection, "SELECT rental_id, amount FROM payment")
+  rentals <- DBI::dbGetQuery(connection, "SELECT rental_id, inventory_id FROM rental")
+  inventory <- DBI::dbGetQuery(connection, "SELECT inventory_id, film_id FROM inventory")
+  films <- DBI::dbGetQuery(connection, "SELECT film_id, title FROM film")
+
+  payments$revenue_cents <- round(payments$amount * 100)
+  result <- merge(payments, rentals, by = "rental_id")
+  result <- merge(result, inventory, by = "inventory_id")
+  result <- merge(result, films, by = "film_id")
+  totals <- aggregate(revenue_cents ~ film_id + title, data = result, FUN = sum)
+  winners <- totals[totals$revenue_cents == max(totals$revenue_cents), ]
+  winners$revenue_usd <- winners$revenue_cents / 100
+  winners <- winners[order(winners$title, winners$film_id),
+                     c("film_id", "title", "revenue_usd")]
+  rownames(winners) <- NULL
+  winners
+}
+film_r <- film_in_r(sakila)
+knitr::kable(film_r, digits = 2, row.names = FALSE,
+             caption = "Film with the greatest total rental revenue: R approach")
+```
+
+### Single SQL query
+
+```{r}
+#| label: film-sql
+film_query <- "
+WITH film_revenue AS (
+  SELECT f.film_id, f.title,
+         SUM(CAST(ROUND(p.amount * 100) AS INTEGER)) AS revenue_cents
+  FROM payment AS p
+  JOIN rental AS r ON p.rental_id = r.rental_id
+  JOIN inventory AS i ON r.inventory_id = i.inventory_id
+  JOIN film AS f ON i.film_id = f.film_id
+  GROUP BY f.film_id, f.title
+)
+SELECT film_id, title, revenue_cents / 100.0 AS revenue_usd
+FROM film_revenue
+WHERE revenue_cents = (SELECT MAX(revenue_cents) FROM film_revenue)
+ORDER BY title, film_id;
+"
+film_sql <- DBI::dbGetQuery(sakila, film_query)
+knitr::kable(film_sql, digits = 2, row.names = FALSE,
+             caption = "Film with the greatest total rental revenue: SQL approach")
+stopifnot(isTRUE(all.equal(film_r, film_sql, check.attributes = FALSE)))
+
+unmatched_payments <- DBI::dbGetQuery(sakila, "
+SELECT COUNT(*) AS payments, SUM(p.amount) AS amount
+FROM payment AS p
+LEFT JOIN rental AS r ON p.rental_id = r.rental_id
+WHERE r.rental_id IS NULL;
+")
+```
+
+`r paste(film_r$title, collapse = ", ")` earned the most rental revenue, USD `r sprintf("%.2f", film_r$revenue_usd[1])`. The `r unmatched_payments$payments` unmatched payments, totaling USD `r sprintf("%.2f", unmatched_payments$amount)`, cannot be linked to films and are excluded.
+
+### Timing comparison
+
+```{r}
+#| label: film-timing
+film_benchmark <- microbenchmark::microbenchmark(
+  R = film_in_r(sakila),
+  SQL = DBI::dbGetQuery(sakila, film_query),
+  times = 50L, unit = "ms"
+)
+film_timing <- summary(film_benchmark, unit = "ms")
+knitr::kable(film_timing[c("expr", "lq", "median", "uq", "neval")],
+             digits = 3, row.names = FALSE,
+             caption = "Film revenue query timing in milliseconds: 50 runs per approach")
+DBI::dbDisconnect(sakila)
+```
+
+For this query, median times are `r round(film_timing$median[film_timing$expr == "R"], 3)` ms (R) and `r round(film_timing$median[film_timing$expr == "SQL"], 3)` ms (SQL). SQLite handles the joins and aggregation before returning the winning rows. These timings reflect repeated local queries.
+
+# Problem 3: Australian Records
+
+## (a) Data source and import
+
+Data source: [Australia — 500 Records](https://www.briandunning.com/sample-data/). I read the synthetic records as character columns to preserve leading zeros in phone numbers and postcodes.
+
+```{r}
+#| label: import-australia
+australia_path <- file.path(data_dir, "au-500.csv")
+if (!file.exists(australia_path)) {
+  archive_path <- file.path(data_dir, "au-500.zip")
+  download.file("https://www.briandunning.com/sample-data/au-500.zip",
+                archive_path, mode = "wb")
+  unzip(archive_path, files = "au-500.csv", exdir = data_dir)
+}
+australia <- read.csv(
+  australia_path, colClasses = "character", stringsAsFactors = FALSE
+)
+dim(australia)
+```
+
+The file contains `r nrow(australia)` records and `r ncol(australia)` variables.
+
+## (b) Percentage of websites ending in .com
+
+I count websites whose addresses end in .com, excluding .com.au.
+
+```{r}
+#| label: com-websites
+web_host <- tolower(trimws(australia$web))
+web_host <- sub("^[[:alpha:]][[:alnum:]+.-]*://", "", web_host)
+web_host <- sub("[/?#].*$", "", web_host)
+web_host <- sub(":[0-9]+$", "", web_host)
+web_host <- sub("\\.$", "", web_host)
+valid_web <- !is.na(web_host) & nzchar(web_host)
+is_com <- grepl("\\.com$", web_host[valid_web])
+website_summary <- data.frame(
+  Websites = sum(valid_web), Com_websites = sum(is_com),
+  Percentage_com = 100 * mean(is_com)
+)
+knitr::kable(website_summary, digits = 2, row.names = FALSE,
+             caption = "Websites whose hostname ends exactly in .com")
+```
+
+The percentage is `r sprintf("%.1f", 100 * mean(is_com))`%. All `r sum(valid_web)` websites in this file end in .com.au.
+
+## (c) Most common email domain
+
+```{r}
+#| label: email-domains
+valid_email <- !is.na(australia$email) & grepl("@", australia$email, fixed = TRUE)
+email_domain <- tolower(trimws(sub("^.*@", "", australia$email[valid_email])))
+domain_counts <- sort(table(email_domain), decreasing = TRUE)
+most_common <- domain_counts[domain_counts == max(domain_counts)]
+domain_summary <- data.frame(
+  Domain = names(most_common), Records = as.integer(most_common)
+)
+knitr::kable(domain_summary, row.names = FALSE, caption = "Most common email domain")
+```
+
+The most common domain is `r paste(names(most_common), collapse = ", ")`, with `r as.integer(most_common[1])` records.
+
+## (d) Non-alphabetic characters in company names
+
+I flag names containing a character other than letters, commas, or whitespace, then repeat the count allowing ampersands.
+
+```{r}
+#| label: company-characters
+valid_company <- !is.na(australia$company_name) & nzchar(australia$company_name)
+companies <- australia$company_name[valid_company]
+has_other <- grepl("[^[:alpha:],[:space:]]", companies)
+has_other_no_ampersand <- grepl("[^[:alpha:],&[:space:]]", companies)
+company_summary <- data.frame(
+  Allowed_characters = c("Letters, commas, whitespace",
+                         "Letters, commas, whitespace, ampersands"),
+  Names_flagged = c(sum(has_other), sum(has_other_no_ampersand)),
+  Names_checked = length(companies),
+  Proportion = c(mean(has_other), mean(has_other_no_ampersand))
+)
+knitr::kable(company_summary, digits = 3, row.names = FALSE,
+             caption = "Proportion of company names containing an additional character")
+```
+
+Allowing ampersands reduces the proportion from `r sprintf("%.3f", mean(has_other))` to `r sprintf("%.3f", mean(has_other_no_ampersand))`.
+
+## (e) Phone number formatting
+
+I format both phone columns as 1234-567-890, preserving all ten digits. The table shows the first ten numbers from each column.
+
+```{r}
+#| label: phone-formatting
+#' Format ten-digit Australian phone numbers as four-three-three digit groups
+#'
+#' @param phone A character vector of phone numbers, possibly with separators.
+#' @return A character vector in xxxx-xxx-xxx format, preserving missing values.
+format_phone <- function(phone) {
+  digits <- gsub("[^0-9]", "", phone)
+  present <- !is.na(phone)
+  if (any(nchar(digits[present]) != 10L)) {
+    stop("Every nonmissing phone number must contain exactly ten digits.")
+  }
+  result <- rep(NA_character_, length(phone))
+  result[present] <- sub(
+    "^([0-9]{4})([0-9]{3})([0-9]{3})$", "\\1-\\2-\\3", digits[present]
+  )
+  result
+}
+
+phone1_formatted <- format_phone(australia$phone1)
+phone2_formatted <- format_phone(australia$phone2)
+phone_examples <- data.frame(
+  Phone_1_original = head(australia$phone1, 10),
+  Phone_1_formatted = head(phone1_formatted, 10),
+  Phone_2_original = head(australia$phone2, 10),
+  Phone_2_formatted = head(phone2_formatted, 10)
+)
+knitr::kable(phone_examples, row.names = FALSE,
+             caption = "First ten phone numbers from each column before and after formatting")
+
+stopifnot(
+  all(grepl("^[0-9]{4}-[0-9]{3}-[0-9]{3}$", phone1_formatted)),
+  all(grepl("^[0-9]{4}-[0-9]{3}-[0-9]{3}$", phone2_formatted)),
+  identical(gsub("-", "", phone1_formatted), gsub("[^0-9]", "", australia$phone1)),
+  identical(gsub("-", "", phone2_formatted), gsub("[^0-9]", "", australia$phone2))
+)
+australia$phone1 <- phone1_formatted
+australia$phone2 <- phone2_formatted
+```
+
+All 1,000 numbers retain their original digits, including leading zeros.
+
+## (f) Histogram of log apartment numbers
+
+I extract the number at the end of each address as the apartment number, following the question's convention.
+
+```{r}
+#| label: apartment-extraction
+has_apartment <- !is.na(australia$address) &
+  grepl("[0-9]+[[:space:]]*$", australia$address)
+apartment_text <- sub(
+  ".*?([0-9]+)[[:space:]]*$", "\\1",
+  australia$address[has_apartment], perl = TRUE
+)
+apartment_number <- as.numeric(apartment_text)
+positive_apartment <- apartment_number[is.finite(apartment_number) & apartment_number > 0]
+
+knitr::kable(
+  head(data.frame(Address = australia$address[has_apartment],
+                  Apartment_number = apartment_number), 10),
+  row.names = FALSE, caption = "Examples of extracted apartment numbers"
+)
+data.frame(
+  Addresses_with_apartments = length(apartment_number),
+  Positive_apartment_numbers = length(positive_apartment),
+  Minimum = min(positive_apartment), Maximum = max(positive_apartment)
+)
+```
+
+This gives `r length(positive_apartment)` positive apartment numbers. The histogram uses natural logarithms.
+
+```{r}
+#| label: fig-log-apartments
+#| fig-cap: "Natural logarithms of the positive apartment numbers"
+#| fig-width: 7
+#| fig-height: 4.5
+hist(
+  log(positive_apartment), breaks = "FD",
+  col = "steelblue3", border = "white",
+  main = "Distribution of log apartment numbers",
+  xlab = "Natural log of apartment number", ylab = "Frequency"
+)
+```
+
+## (g) Leading digits and Benford's law
+
+I compare the leading digits with Benford probabilities $\log_{10}(1+1/d)$ for $d=1,\ldots,9$, using a chi-squared goodness-of-fit test.
+
+```{r}
+#| label: benford-test
+leading_digit <- as.integer(substr(as.character(positive_apartment), 1, 1))
+digit_counts <- table(factor(leading_digit, levels = 1:9))
+benford_probabilities <- log10(1 + 1 / (1:9))
+benford_test <- chisq.test(as.numeric(digit_counts), p = benford_probabilities)
+
+benford_table <- data.frame(
+  Leading_digit = 1:9,
+  Observed = as.integer(digit_counts),
+  Expected = length(leading_digit) * benford_probabilities,
+  Observed_pct = 100 * as.numeric(digit_counts) / length(leading_digit),
+  Benford_pct = 100 * benford_probabilities
+)
+knitr::kable(benford_table, digits = 2, row.names = FALSE,
+             caption = "Observed leading digits compared with Benford's law")
+
+benford_test
+```
+
+```{r}
+#| label: fig-benford-comparison
+#| fig-cap: "Observed and Benford leading-digit percentages"
+#| fig-width: 7
+#| fig-height: 4.5
+barplot(
+  rbind(benford_table$Observed_pct, benford_table$Benford_pct),
+  beside = TRUE, names.arg = 1:9,
+  col = c("steelblue3", "grey65"), border = NA,
+  xlab = "Leading digit", ylab = "Percentage",
+  main = "Apartment numbers and Benford's law",
+  legend.text = c("Observed", "Benford"),
+  args.legend = list(x = "topright", bty = "n")
+)
+```
+
+The test rejects Benford's distribution ($\chi^2=$ `r round(unname(benford_test$statistic), 3)`, df = `r unname(benford_test$parameter)`, $p=$ `r format.pval(benford_test$p.value, digits = 3)`). Only `r digit_counts[1]` numbers start with 1, compared with `r round(benford_test$expected[1], 1)` expected. All expected counts exceed five.
+
+The apartment numbers fail this Benford check. However, real apartment numbers are assigned labels and need not follow Benford's law, so this test alone would not convince me that the data are fake.
+
+# Sources and acknowledgments
+
+-   ChatGPT assisted with drafting the code style, explanations, and verifying results.
