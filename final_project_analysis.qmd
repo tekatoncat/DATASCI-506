@@ -1,0 +1,197 @@
+---
+title: "The Gender Gap in Weekly Work Hours"
+subtitle: "STATS 506 | GSS analysis for 2010 and 2018"
+format: html
+execute:
+  echo: true
+---
+
+This notebook reproduces the reference analysis written and run with OpenAI Codex. To render it locally, install the R packages `haven`, `survey`, `ggplot2`, `knitr`, and `rmarkdown`, then run `quarto render analysis.qmd`. On the first run, the notebook downloads the GSS Stata archive if it is missing from `data/`.
+
+## Analysis code
+
+```{r}
+#| label: analysis-code
+suppressPackageStartupMessages({
+  library(haven)
+  library(survey)
+  library(ggplot2)
+})
+
+run_analysis <- function(data_dir = "data", output_dir = "output") {
+  years <- c(2010L, 2018L)
+  data_url <- paste0("https://gss.norc.org/content/dam/gss/get-the-data/",
+                     "documents/stata/GSS_stata.zip")
+  dir.create(data_dir, showWarnings = FALSE, recursive = TRUE)
+  dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
+  zip_file <- file.path(data_dir, "GSS_stata.zip")
+  if (!file.exists(zip_file)) {
+    options(timeout = max(getOption("timeout"), 300))
+    download_path <- tempfile(tmpdir = data_dir, fileext = ".zip")
+    on.exit(unlink(download_path), add = TRUE)
+    download.file(data_url, download_path, mode = "wb")
+    stopifnot(file.rename(download_path, zip_file))
+  }
+  entry <- grep("\\.dta$", unzip(zip_file, list = TRUE)$Name,
+                value = TRUE, ignore.case = TRUE)
+  stopifnot(length(entry) == 1L)
+  dta_file <- file.path(data_dir, entry)
+  if (!file.exists(dta_file)) unzip(zip_file, files = entry, exdir = data_dir)
+
+  # Stata's reserved values import as tagged NAs and remain missing here.
+  columns <- c("fileversion", "year", "id", "wrkstat", "hrs1", "sex", "age",
+               "degree", "race", "marital", "wtssnrps", "vstrat", "vpsu")
+  column_names <- names(read_dta(dta_file, n_max = 0))
+  selected <- column_names[match(columns, tolower(column_names))]
+  stopifnot(!anyNA(selected))
+  gss <- as.data.frame(read_dta(dta_file, col_select = tidyselect::all_of(selected)))
+  names(gss) <- tolower(names(gss))
+  if (any(abs(as.numeric(gss$fileversion) - 7224.31) > 0.0001, na.rm = TRUE)) {
+    warning("The download differs from Release 3a (FILEVERSION 7224.31).")
+  }
+  gss <- gss[gss$year %in% years, columns]
+  stopifnot(!anyDuplicated(gss[c("year", "id")]))
+  age_ok <- gss$age %in% 25:64
+  at_work <- gss$wrkstat %in% 1:2
+  hours_ok <- gss$hrs1 %in% 0:89
+
+  gss$hours <- ifelse(hours_ok, as.numeric(gss$hrs1), NA_real_)
+  gss$age <- as.numeric(gss$age)
+  gss$sex <- factor(as.numeric(gss$sex), 1:2, c("Men", "Women"))
+  gss$degree <- factor(as.numeric(gss$degree), 0:4,
+                       c("Below high school", "High school", "Associate",
+                         "Bachelor's", "Graduate"))
+  gss$race <- factor(as.numeric(gss$race), 1:3, c("White", "Black", "Other"))
+  gss$marital <- factor(as.numeric(gss$marital), 1:5,
+                        c("Married", "Widowed", "Divorced", "Separated", "Never married"))
+  gss$wave <- factor(as.numeric(gss$year), years)
+  gss$stratum <- interaction(gss$wave, gss$vstrat, drop = TRUE)
+  gss$eligible <- age_ok & at_work
+  gss$complete <- complete.cases(gss[c("hours", "sex", "degree", "race", "marital")])
+  stopifnot(all(is.finite(gss$wtssnrps) & gss$wtssnrps > 0),
+            !anyNA(gss[c("stratum", "vpsu")]))
+
+  flow <- do.call(rbind, lapply(years, function(y) {
+    in_year <- gss$year == y
+    eligible <- in_year & gss$eligible
+    data.frame(year = y, interviewed = sum(in_year), age_25_64 = sum(in_year & age_ok),
+               working = sum(eligible), missing_hours = sum(eligible & !hours_ok),
+               missing_other = sum(eligible & hours_ok & !gss$complete),
+               analyzed = sum(eligible & gss$complete))
+  }))
+
+  # Build the full design before subsetting so domain variances use the full design.
+  original_options <- options(survey.lonely.psu = "adjust")
+  on.exit(options(original_options), add = TRUE)
+  design <- svydesign(ids = ~vpsu, strata = ~stratum, weights = ~wtssnrps,
+                      data = gss, nest = TRUE)
+  workers <- subset(design, eligible & complete)
+  model <- svyglm(hours ~ sex * wave + age + I(age^2) + degree + race + marital,
+                  design = workers)
+
+  groups <- expand.grid(sex = levels(gss$sex), wave = levels(gss$wave),
+                        stringsAsFactors = FALSE)
+  raw <- lapply(seq_len(nrow(groups)), function(i) {
+    group <- groups[i, ]
+    d <- subset(workers, sex == group$sex & wave == group$wave)
+    qu <- svyquantile(~hours, d, quantiles = c(.25, .50, .75), ci = FALSE)
+    data.frame(group, n = nrow(d$variables), mean = unname(coef(svymean(~hours, d))),
+               q25 = unname(coef(qu)[1]), median = unname(coef(qu)[2]),
+               q75 = unname(coef(qu)[3]))
+  })
+  raw <- do.call(rbind, raw)
+
+  # Average model rows over the same pooled covariate distribution each time.
+  reference <- workers$variables
+  w <- weights(workers)
+  model_terms <- delete.response(terms(model))
+  b <- coef(model)
+  V <- vcov(model)
+  standardize <- function(sex_value, wave_value) {
+    new <- reference
+    new$sex <- factor(sex_value, levels = levels(reference$sex))
+    new$wave <- factor(wave_value, levels = levels(reference$wave))
+    X <- model.matrix(model_terms, new, contrasts.arg = model$contrasts,
+                      xlev = model$xlevels)
+    colSums(X[, names(b), drop = FALSE] * w) / sum(w)
+  }
+  L <- t(vapply(seq_len(nrow(groups)), function(i) {
+    standardize(groups$sex[i], groups$wave[i])
+  }, numeric(length(b))))
+  rownames(L) <- paste(groups$sex, groups$wave)
+  gaps <- rbind(`2010` = L["Women 2010", ] - L["Men 2010", ],
+                `2018` = L["Women 2018", ] - L["Men 2018", ])
+  gap_change <- gaps["2018", ] - gaps["2010", ]
+  interaction <- grep(":", names(b), value = TRUE)
+  stopifnot(length(interaction) == 1L,
+            isTRUE(all.equal(sum(gap_change * b), unname(b[interaction]))))
+
+  # Inference for adjusted means is conditional on the pooled reference mix.
+  # In the gap contrasts the reference covariate terms cancel.
+  df <- model$df.residual
+  summarize_contrasts <- function(mat) {
+    est <- drop(mat %*% b)
+    se <- sqrt(diag(mat %*% V %*% t(mat)))
+    critical <- qt(.975, df)
+    data.frame(estimate = unname(est), se = unname(se),
+               lower = unname(est - critical * se), upper = unname(est + critical * se),
+               p = unname(2 * pt(-abs(est / se), df)))
+  }
+  adjusted <- cbind(groups, summarize_contrasts(L))
+  differences <- cbind(comparison = c("2010", "2018", "2018 minus 2010"),
+                       summarize_contrasts(rbind(gaps, gap_change)))
+
+  gap_plot <- transform(differences[1:2, ],
+                        comparison = factor(comparison, levels = c("2018", "2010")))
+  plot <- ggplot(gap_plot, aes(x = estimate, y = comparison)) +
+    geom_vline(xintercept = 0, linetype = "dashed", linewidth = .45, colour = "grey55") +
+    geom_segment(aes(x = lower, xend = upper, yend = comparison),
+                 linewidth = .9, colour = "#284B5C") +
+    geom_point(size = 2.8, colour = "#284B5C") +
+    scale_x_continuous(breaks = scales::breaks_width(2)) +
+    labs(x = "Adjusted difference in hours (women minus men)", y = NULL) +
+    theme_minimal(base_size = 11) +
+    theme(panel.grid.minor = element_blank(), panel.grid.major.y = element_blank(),
+          plot.margin = margin(4, 12, 4, 4), axis.text = element_text(colour = "grey15"))
+  ggsave(file.path(output_dir, "adjusted_gaps.png"), plot, width = 5.8, height = 1.52,
+         units = "in", dpi = 360, bg = "white")
+
+  write.csv(flow, file.path(output_dir, "sample_flow.csv"), row.names = FALSE)
+  write.csv(raw, file.path(output_dir, "descriptive_hours.csv"), row.names = FALSE)
+  write.csv(adjusted, file.path(output_dir, "adjusted_hours.csv"), row.names = FALSE)
+  write.csv(differences, file.path(output_dir, "gap_contrasts.csv"), row.names = FALSE)
+  writeLines(capture.output(sessionInfo()), file.path(output_dir, "session_info.txt"))
+  invisible(list(flow = flow, raw = raw, adjusted = adjusted, differences = differences, df = df))
+}
+```
+
+## Run the analysis
+
+The analysis writes the result tables, plot, and R session information to `output/`.
+
+```{r}
+#| label: run-analysis
+results <- run_analysis()
+```
+
+## Sample and descriptive statistics
+
+```{r}
+#| label: sample-and-descriptives
+knitr::kable(results$flow, caption = "Sample selection by year")
+knitr::kable(results$raw, digits = 2, caption = "Weekly hours by sex and year")
+```
+
+## Adjusted means and gaps
+
+```{r}
+#| label: adjusted-results
+knitr::kable(results$adjusted, digits = 3, caption = "Adjusted weekly hours")
+knitr::kable(results$differences, digits = 3, caption = "Women minus men and change from 2010 to 2018")
+```
+
+```{r}
+#| label: fig-adjusted-gaps
+#| fig-cap: "Adjusted gap in weekly hours. Bars show 95% confidence intervals."
+knitr::include_graphics("output/adjusted_gaps.png")
+```
